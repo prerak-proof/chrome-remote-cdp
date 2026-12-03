@@ -1,0 +1,67 @@
+name: nas-chrome
+
+services:
+  nas-chrome:
+    build: .
+    container_name: nas-chrome
+    environment:
+      # VNC password for the noVNC page. Set it in the stack's .env
+      # file or Dockge's environment editor, on the NAS only. Never
+      # commit it. Letters/digits/simple symbols. If unset, x11vnc
+      # runs without a password (the controller logs a warning).
+      - VNC_PASSWORD=${VNC_PASSWORD:-}
+      # Chromium idle park, in seconds (default 900 = 15 minutes).
+      - IDLE_SECONDS=${IDLE_SECONDS:-900}
+      # Repo ref the bootstrap fetches on a refresh (POST
+      # /refresh_code). Default: the main branch.
+      - CHROME_REF=${CHROME_REF:-refs/heads/main}
+      # Optional, EXPERIMENTAL: comma-separated CIDRs allowed to
+      # reach the CDP proxy and control port in-container; loopback
+      # always allowed. NOT reliable in this deployment shape --
+      # under Docker published-port NAT the source IP seen
+      # in-container is typically the bridge gateway, not the real
+      # client. The specific-IP publish below is the real gate.
+      # Leave unset. See README.md, SECURITY.
+      # - CDP_ALLOW_CIDRS=100.64.0.0/10
+    volumes:
+      # Chromium profile (logins) persists here. Runs as root inside
+      # the container, so there is no PUID/PGID matching to get wrong.
+      - /volume2/PRERAK/nas-chrome/config:/config
+    ports:
+      # noVNC web desktop (your eyes): http://<nas>:6082/vnc.html
+      # Plain wildcard publish, as before -- password-protected, and
+      # it worked throughout the 2026-12-03 outage. (6080 and 6081
+      # are already taken on the NAS; container side stays 6080.)
+      - "6082:6080"
+      # CDP proxy (Rocky's hands) and the control port: published
+      # ONLY on the host's tailnet address. TAILNET_IP comes from
+      # the stack .env, written by deploy.sh after discovering the
+      # address on the box -- never hand-edit it, never hardcode it.
+      # The 127.0.0.1 default is the fail-safe for when .env has not
+      # been generated yet (e.g. someone presses Up in Dockge
+      # directly): loopback always exists, so it can never wedge
+      # Docker's endpoint programming, and CDP stays unexposed
+      # until deploy.sh supplies the real tailnet IP. Always start
+      # the stack via ./deploy.sh. See README.md, SECURITY, for the
+      # residual restart-time race this design still carries.
+      - "${TAILNET_IP:-127.0.0.1}:19222:9222"
+      - "${TAILNET_IP:-127.0.0.1}:19224:9224"
+    networks:
+      - ai-bridge
+    shm_size: "1gb"
+    restart: unless-stopped
+    healthcheck:
+      # Runs INSIDE the container (loopback there always works --
+      # the control server binds 0.0.0.0 in-container). 200 means
+      # the controller answered; "parked" is a healthy state
+      # (Chromium intentionally stopped), so this checks the
+      # controller and its report, not Chromium being up.
+      test: ["CMD", "python3", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9224/health', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+networks:
+  ai-bridge:
+    external: true
