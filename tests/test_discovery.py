@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for discover_tailnet_ip.py (deploy-time discovery).
+"""Unit tests for discover_tailnet_ip.py (the .env setup helper).
 
 Run: python3 -m unittest discover -s tests -v
 Standard library only.

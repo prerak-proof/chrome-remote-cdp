@@ -8,30 +8,45 @@ Single owner of the whole stack lifecycle:
     with backoff if they die.
   - Chromium is the workload child: started on boot, parked after
     IDLE_SECONDS with no CDP/VNC activity, woken on demand. Its real
-    CDP port (9223) is container-internal.
-  - The CDP proxy (container port 9222) is integrated into this
+    CDP port (9223) binds host loopback only and is reachable only
+    through the proxy.
+  - The CDP proxy (host port 19222) is integrated into this
     process: a connection wakes Chromium, waits for the backend,
     then pipes bytes both ways. There is no separate proxy process
     to die silently -- if this process dies, the container dies and
     Docker's restart policy is the watchdog.
-  - The control server (container port 9224) reports per-layer health and can
+  - The control server (host port 19224) reports per-layer health and can
     launch/park Chromium, so a failure is diagnosable in one call:
     GET /health, POST /launch, POST /park. POST /restart and
     POST /refresh_code respond, then exit this process on purpose so
     Docker restarts the container (refresh_code additionally leaves
     a marker telling the bootstrap to fetch fresh code first).
 
-Networking: the container joins the external ai-bridge Docker
-network (the house pattern for NAS stacks). Inside the container
-everything binds 0.0.0.0 as in the old stack -- CDP proxy 9222,
-control 9224, websockify 6080, x11vnc 5900, Chromium backend 9223.
-The security gate is on the HOST side: compose publishes the CDP
-and control ports bound only to the NAS's tailnet address, which
-deploy.sh discovers on the box at deploy time and writes into the
-stack .env (TAILNET_IP) -- no hardcoded address anywhere. The
-controller cannot see the host-side publish from inside a bridge
-network; /health reports the container's own interfaces factually
-(tailnet_bind) and claims nothing about the host bind.
+Networking: the container uses HOST networking (network_mode:
+host) -- there are no Docker port publishes and the container
+joins no Docker network, so there is no publish for Docker to
+wedge (the 2026-12-03 failure class). Every listener's bind
+address is therefore explicit in this controller, and the
+controller itself is the security gate:
+
+  - CDP proxy (19222) and control (19224) bind ONLY to the host's
+    Tailscale IPv4 address -- discovered in-process, by interface
+    (interfaces named tailscale* preferred, else any address in
+    100.64.0.0/10) -- plus 127.0.0.1 for on-box testing and the
+    compose healthcheck. Never wildcard: CDP does not exist on
+    the LAN. The discovered address is re-scanned every
+    RESCAN_SECONDS; listeners bind, rebind or unbind as Tailscale
+    comes, changes or goes, with no restart and no configured
+    address anywhere.
+  - websockify/noVNC binds 0.0.0.0 on 6082 (Prerak's eyes;
+    password-protected, reachable from LAN and tailnet as the old
+    6082 publish was).
+  - x11vnc (15900) and Chromium's CDP backend (9223) bind host
+    loopback only.
+
+/health reports the tailscale discovery and listener state
+factually (the `tailscale` block): interface, address, and
+whether each of CDP/control is actually bound to it.
 
 Lock recovery is part of the lifecycle, by design:
   - Before every Xvfb start (with no Xvfb running), stale
@@ -79,13 +94,14 @@ def env_int(name, default):
 PROFILE_DIR = os.environ.get("PROFILE_DIR", "/config/profile")
 IDLE_SECONDS = env_int("IDLE_SECONDS", 900)
 DISPLAY_NUM = env_int("DISPLAY_NUM", 99)
-# Container-internal ports (bridge network; the host-side published
-# ports are 19222/19224/6082 -- see docker-compose.yaml).
-CDP_PROXY_PORT = env_int("CDP_PROXY_PORT", 9222)
+# Host ports (network_mode: host -- these ARE the host's ports;
+# see the module docstring for each listener's bind addresses).
+CDP_PROXY_PORT = env_int("CDP_PROXY_PORT", 19222)
 CDP_BACKEND_PORT = env_int("CDP_BACKEND_PORT", 9223)
-CONTROL_PORT = env_int("CONTROL_PORT", 9224)
-VNC_PORT = env_int("VNC_PORT", 5900)
-NOVNC_PORT = env_int("NOVNC_PORT", 6080)
+CONTROL_PORT = env_int("CONTROL_PORT", 19224)
+VNC_PORT = env_int("VNC_PORT", 15900)
+NOVNC_PORT = env_int("NOVNC_PORT", 6082)
+RESCAN_SECONDS = env_int("RESCAN_SECONDS", 10)
 CHROMIUM_BIN = os.environ.get("CHROMIUM_BIN", "chromium")
 CHROMIUM_LOG = os.environ.get("CHROMIUM_LOG", "/tmp/chromium.log")
 BACKEND_WAIT_SECONDS = env_int("BACKEND_WAIT_SECONDS", 120)
@@ -125,15 +141,15 @@ def log(msg):
 
 
 def ip_allowed(ip_str):
-    """CDP/control source allowlist. EXPERIMENTAL -- see README.
+    """CDP/control source allowlist. Optional extra gate -- see
+    README.
 
     Empty list = allow all. Loopback is always allowed (the compose
-    healthcheck depends on it). Known limitation, documented in the
-    README SECURITY section: under Docker published-port NAT the
-    source IP seen in-container is typically the bridge gateway, not
-    the real client, so this list is NOT reliable as a gate in this
-    deployment shape. The specific-IP host publish (TAILNET_IP) is
-    the real gate; this is kept only as an optional extra signal.
+    healthcheck depends on it). With host networking the source IP
+    the controller sees IS the real client address (no Docker NAT),
+    so this list is meaningful here -- but the primary gate is the
+    bind itself: the CDP and control listeners exist only on the
+    host's Tailscale address and on loopback, never on the LAN.
     """
     if not ALLOW_NETS:
         return True
@@ -146,13 +162,13 @@ def ip_allowed(ip_str):
     return any(ip in net for net in ALLOW_NETS)
 
 
-# ------------------------------------------------- interface reporting
-# The authoritative tailnet discovery happens at deploy time, on the
-# host, in discover_tailnet_ip.py (driven by deploy.sh). The copies
-# below exist only so /health can report the container's own
-# interfaces factually; on a bridge network the host's tailnet
-# address is normally NOT visible in-container, and the controller
-# does not pretend otherwise.
+# ------------------------------------------------- tailscale discovery
+# Load-bearing under host networking: the controller discovers the
+# host's Tailscale IPv4 address by interface (the standalone
+# discover_tailnet_ip.py performs the same selection on the host
+# as an operator diagnostic) and binds the CDP proxy and control
+# listeners to it. The selection functions are pure and
+# unit-tested (tests/test_discovery.py, tests/test_listeners.py).
 
 TAILNET_NET = ipaddress.ip_network("100.64.0.0/10")
 SIOCGIFADDR = 0x8915
@@ -200,6 +216,33 @@ def enumerate_interface_addresses():
     finally:
         sock.close()
     return results
+
+
+def choose_tailnet(candidates):
+    """Pure function: like choose_tailnet_address, but also returns
+    the interface the address was found on: (interface, address),
+    or (None, None) when there is no Tailscale address."""
+    addr = choose_tailnet_address(candidates)
+    if addr is None:
+        return None, None
+    for iface, candidate in candidates:
+        if candidate == addr:
+            return iface, addr
+    return None, addr
+
+
+def bind_transition(current, desired):
+    """Pure function: what a tailscale listener must do when the
+    discovered address changes. current/desired are the bound and
+    discovered addresses (or None). Returns keep | bind | unbind |
+    rebind."""
+    if current == desired:
+        return "keep"
+    if current is None:
+        return "bind"
+    if desired is None:
+        return "unbind"
+    return "rebind"
 
 
 # ---------------------------------------------------------------- helpers
@@ -383,7 +426,8 @@ class Stack:
         self.openbox = Child("openbox", ["openbox"], env_extra={"DISPLAY": DISPLAY})
         self.x11vnc = None  # built after the password file exists
         self.novnc = Child("novnc", ["websockify", "--web", "/usr/share/novnc",
-                                     str(NOVNC_PORT), f"localhost:{VNC_PORT}"])
+                                     f"0.0.0.0:{NOVNC_PORT}",
+                                     f"localhost:{VNC_PORT}"])
         self.infra = []  # filled by start_infra()
 
         # Chromium state machine: parked | starting | running | failed
@@ -478,7 +522,11 @@ class Stack:
     # ---------------------------------------------------------- infra
 
     def build_x11vnc(self):
+        # -listen localhost: under host networking the VNC port is a
+        # host port; it must exist on host loopback only (websockify
+        # connects to it locally). Never on the LAN.
         argv = ["x11vnc", "-display", DISPLAY, "-forever", "-shared",
+                "-listen", "localhost",
                 "-rfbport", str(VNC_PORT)]
         if VNC_PASSWORD:
             passfile = "/tmp/vncpass"
@@ -548,11 +596,10 @@ class Stack:
         return [
             CHROMIUM_BIN,
             f"--remote-debugging-port={CDP_BACKEND_PORT}",
-            # Container-internal only (never published); 0.0.0.0
-            # within the container network, as in the old stack --
-            # the proxy and Chromium are the same container, and the
-            # host-side gate is the specific-IP publish in compose.
-            "--remote-debugging-address=0.0.0.0",
+            # Host loopback only: under host networking this port
+            # is a host port, and the backend must be reachable only
+            # through the CDP proxy (same network namespace).
+            "--remote-debugging-address=127.0.0.1",
             f"--user-data-dir={PROFILE_DIR}",
             "--no-sandbox",
             "--test-type",
@@ -812,35 +859,35 @@ class Stack:
             "cdp_proxy": {
                 "listening": self.proxy_listening,
                 "port": CDP_PROXY_PORT,
+                "binds": LISTENERS.binds("cdp"),
                 "active_sessions": sessions,
             },
             "control": {
                 "listening": self.control_listening,
                 "port": CONTROL_PORT,
+                "binds": LISTENERS.binds("control"),
             },
-            # Factual, in-container view only: the host-side publish
-            # (compose, via TAILNET_IP from deploy.sh) is NOT visible
-            # from inside a bridge network and is not claimed here.
-            # On ai-bridge the container normally has no 100.x
-            # address; that is expected, not an error.
-            "tailnet_bind": {
-                "container_interfaces": [
-                    {"interface": iface, "address": addr}
-                    for iface, addr in enumerate_interface_addresses()
-                ],
-                "tailnet_address_visible_in_container":
-                    choose_tailnet_address(enumerate_interface_addresses()),
-                "host_publish_visible_from_container": False,
-            },
+            # Factual listener state from the ListenerManager: the
+            # host Tailscale address the controller discovered by
+            # interface, and whether CDP/control are actually bound
+            # to it. address null = no Tailscale address on the host
+            # right now; the tailscale listeners are then down (and
+            # the overall status below reads "degraded", because
+            # CDP/control are unreachable from the tailnet), while
+            # the loopback listeners keep the stack diagnosable.
+            "tailscale": LISTENERS.info(),
             "profile_lock": lock_status,
             "last_lock_recovery": self.last_lock_recovery,
         }
         data.update(self.code_info())
         infra_ok = xvfb_up and data["vnc"]["port_accepting"] \
             and data["novnc"]["port_accepting"]
+        ts = data["tailscale"]
+        ts_ok = ts["address"] is not None and ts["cdp_bound"] \
+            and ts["control_bound"]
         if state == "parked":
-            data["status"] = "parked" if infra_ok else "degraded"
-        elif state == "running" and infra_ok and backend_up:
+            data["status"] = "parked" if (infra_ok and ts_ok) else "degraded"
+        elif state == "running" and infra_ok and backend_up and ts_ok:
             data["status"] = "ok"
         else:
             data["status"] = "degraded"
@@ -943,16 +990,11 @@ def handle_cdp_client(client, addr):
             pass
 
 
-def cdp_proxy_loop():
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("0.0.0.0", CDP_PROXY_PORT))
-    server.listen(16)
-    server.settimeout(1.0)
-    STACK.proxy_listening = True
-    log(f"cdp proxy listening on 0.0.0.0:{CDP_PROXY_PORT}, "
-        f"backend {CDP_BACKEND_PORT}")
-    while not STACK.shutdown.is_set():
+def cdp_accept_loop(server, stop):
+    """Accept loop for one CDP proxy listener (one bind address).
+    Runs in the listener's own thread; exits when stop is set
+    (rebind/unbind) or the stack shuts down."""
+    while not stop.is_set() and not STACK.shutdown.is_set():
         try:
             client, addr = server.accept()
         except socket.timeout:
@@ -966,8 +1008,10 @@ def cdp_proxy_loop():
             continue
         threading.Thread(target=handle_cdp_client, args=(client, addr),
                          daemon=True).start()
-    server.close()
-    STACK.proxy_listening = False
+    try:
+        server.close()
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- control
@@ -1055,17 +1099,175 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
                                             "/restart", "/refresh_code"]})
 
 
-def control_loop():
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", CONTROL_PORT),
-                                             ControlHandler)
-    server.daemon_threads = True
-    server.timeout = 1.0
-    STACK.control_listening = True
-    log(f"control server listening on 0.0.0.0:{CONTROL_PORT}")
-    while not STACK.shutdown.is_set():
-        server.handle_request()
-    server.server_close()
-    STACK.control_listening = False
+class ListenerManager:
+    """Owns the CDP-proxy and control-server listeners and their
+    bind addresses under host networking.
+
+    Each service binds two addresses: 127.0.0.1 (host loopback --
+    on-box testing and the compose healthcheck; reachable only
+    from the NAS itself) and the host's discovered Tailscale IPv4
+    address. Never 0.0.0.0: CDP/control must not exist on the LAN.
+
+    The tailscale listeners are managed: rescan() (called from the
+    supervisor loop, throttled to RESCAN_SECONDS) re-runs the
+    interface discovery and binds / rebinds / unbinds them as the
+    address appears, changes or disappears. If no Tailscale
+    address exists, the tailscale listeners stay down, everything
+    else runs normally, and the scan keeps retrying -- no crash,
+    no wedge.
+    """
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.lock = threading.Lock()
+        self.listeners = {}  # (service, addr) -> record dict
+        self.tailscale_iface = None
+        self.tailscale_addr = None
+        self.last_scan = 0.0
+
+    # ------------------------------------------------ starts/stops
+
+    def _start_cdp(self, addr):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            server.bind((addr, CDP_PROXY_PORT))
+        except OSError as exc:
+            log(f"cdp proxy: could not bind {addr}:{CDP_PROXY_PORT}: {exc}")
+            server.close()
+            return None
+        server.listen(16)
+        server.settimeout(1.0)
+        stop = threading.Event()
+        record = {"service": "cdp", "addr": addr, "stop": stop,
+                  "listening": True}
+        thread = threading.Thread(target=cdp_accept_loop,
+                                  args=(server, stop), daemon=True,
+                                  name=f"cdp-proxy-{addr}")
+        record["thread"] = thread
+        with self.lock:
+            self.listeners[("cdp", addr)] = record
+        thread.start()
+        log(f"cdp proxy listening on {addr}:{CDP_PROXY_PORT}, "
+            f"backend {CDP_BACKEND_PORT}")
+        return record
+
+    def _start_control(self, addr):
+        try:
+            server = http.server.ThreadingHTTPServer((addr, CONTROL_PORT),
+                                                     ControlHandler)
+        except OSError as exc:
+            log(f"control: could not bind {addr}:{CONTROL_PORT}: {exc}")
+            return None
+        server.daemon_threads = True
+        record = {"service": "control", "addr": addr, "server": server,
+                  "listening": True}
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.2},
+                                  daemon=True, name=f"control-{addr}")
+        record["thread"] = thread
+        with self.lock:
+            self.listeners[("control", addr)] = record
+        thread.start()
+        log(f"control server listening on {addr}:{CONTROL_PORT}")
+        return record
+
+    def _start(self, service, addr):
+        if service == "cdp":
+            return self._start_cdp(addr)
+        return self._start_control(addr)
+
+    def _stop(self, service, addr):
+        with self.lock:
+            record = self.listeners.pop((service, addr), None)
+        if record is None:
+            return
+        if service == "cdp":
+            record["stop"].set()
+            record["thread"].join(timeout=3.0)
+        else:
+            record["server"].shutdown()
+            record["server"].server_close()
+        record["listening"] = False
+        log(f"{service} listener on {addr} stopped")
+        self._sync_flags()
+
+    # ------------------------------------------------ state
+
+    def _sync_flags(self):
+        self.stack.proxy_listening = self.any_listening("cdp")
+        self.stack.control_listening = self.any_listening("control")
+
+    def any_listening(self, service):
+        with self.lock:
+            return any(rec.get("listening")
+                       for (svc, _), rec in self.listeners.items()
+                       if svc == service)
+
+    def binds(self, service):
+        with self.lock:
+            return sorted(addr for (svc, addr) in self.listeners
+                          if svc == service)
+
+    def _tailscale_addr_for(self, service):
+        with self.lock:
+            for (svc, addr) in self.listeners:
+                if svc == service and addr != "127.0.0.1":
+                    return addr
+        return None
+
+    def info(self):
+        addr = self.tailscale_addr
+        with self.lock:
+            keys = set(self.listeners)
+        return {
+            "interface": self.tailscale_iface if addr else None,
+            "address": addr,
+            "cdp_bound": bool(addr) and ("cdp", addr) in keys,
+            "control_bound": bool(addr) and ("control", addr) in keys,
+        }
+
+    # ------------------------------------------------ lifecycle
+
+    def start_loopback(self):
+        self._start_cdp("127.0.0.1")
+        self._start_control("127.0.0.1")
+        self._sync_flags()
+
+    def rescan(self, force=False):
+        now = time.time()
+        if not force and now - self.last_scan < RESCAN_SECONDS:
+            return
+        self.last_scan = now
+        iface, addr = choose_tailnet(enumerate_interface_addresses())
+        if addr != self.tailscale_addr:
+            if addr is None:
+                log("tailscale: address gone; tailscale listeners "
+                    "will unbind (loopback listeners stay up)")
+            else:
+                log(f"tailscale: discovered {addr} on {iface}")
+        for service in ("cdp", "control"):
+            current = self._tailscale_addr_for(service)
+            action = bind_transition(current, addr)
+            if action == "keep":
+                continue
+            if action in ("unbind", "rebind") and current is not None:
+                log(f"tailscale: {service} unbinding {current} "
+                    f"({'address gone' if addr is None else 'address changed to ' + addr})")
+                self._stop(service, current)
+            if action in ("bind", "rebind") and addr is not None:
+                if self._start(service, addr) is not None:
+                    log(f"tailscale: {service} bound to {addr} "
+                        f"(interface {iface})")
+                else:
+                    log(f"tailscale: {service} could not bind {addr}; "
+                        "will retry on the next scan")
+        self.tailscale_iface = iface if addr else None
+        self.tailscale_addr = addr
+        self._sync_flags()
+
+
+LISTENERS = ListenerManager(STACK)
 
 
 # ---------------------------------------------------------------- main
@@ -1087,12 +1289,8 @@ def main():
 
     STACK.start_infra()
 
-    proxy_thread = threading.Thread(target=cdp_proxy_loop, daemon=True,
-                                    name="cdp-proxy")
-    proxy_thread.start()
-    control_thread = threading.Thread(target=control_loop, daemon=True,
-                                      name="control")
-    control_thread.start()
+    LISTENERS.start_loopback()
+    LISTENERS.rescan(force=True)
 
     STACK.start_chromium("container boot")
 
@@ -1100,6 +1298,7 @@ def main():
         sync_reaped(STACK.all_children())
         STACK.supervise_infra()
         STACK.supervise_chromium()
+        LISTENERS.rescan()
         time.sleep(1.0)
 
     STACK.shutdown_all()

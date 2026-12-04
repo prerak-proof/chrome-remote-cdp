@@ -37,9 +37,11 @@ RUN mkdir -p /app-live
 
 ENV PYTHONUNBUFFERED=1
 
-# Container ports (see docker-compose.yaml for how they are
-# published on the host): 6080 = noVNC web page, 9222 = CDP proxy,
-# 9224 = control/health. (9223, Chromium's real CDP port, and 5900,
-# VNC, are container-internal and never published.)
-EXPOSE 6080 9222 9224
+# Host networking (network_mode: host): there are no published
+# ports. The controller binds host ports directly, each with an
+# explicit address: 6082 = noVNC web page (0.0.0.0), 19222 = CDP
+# proxy and 19224 = control/health (host Tailscale address +
+# loopback only), 9223 = Chromium's real CDP and 15900 = VNC
+# (host loopback only). EXPOSE is documentation only here.
+EXPOSE 6082 19222 19224
 ENTRYPOINT ["python3", "/app/bootstrap.py"]

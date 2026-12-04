@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Discover this host's Tailscale IPv4 address. Deploy-time tool.
+"""Discover this host's Tailscale IPv4 address. Host diagnostic.
 
 Prints the host's IPv4 address in Tailscale's CGNAT range
 (100.64.0.0/10) on stdout and exits 0. When no such address exists,
-prints a clear error to stderr and exits 1 -- deploy.sh treats that
-as fail-closed and does not start the stack.
+prints a clear error to stderr and exits 1.
 
-This runs ON THE HOST (driven by deploy.sh), not in the container:
-the address it finds is written into the stack's .env as TAILNET_IP,
-and docker-compose.yaml publishes the CDP/control ports bound to
-that address only. No address is hardcoded anywhere.
+Nobody needs to run this for the stack to work: under host
+networking the controller performs this same selection in-process
+(same rules: interfaces named tailscale* preferred, else any
+100.64.0.0/10 address) and binds the CDP/control listeners to the
+address it finds. This script is the operator's window onto that
+logic -- run it on the NAS to see what the controller should
+discover, e.g. when /health's `tailscale` block disagrees with
+expectations. No address is hardcoded anywhere, and none is
+configured anywhere either.
 
 Enumeration: socket.if_nameindex + SIOCGIFADDR ioctl (standard
 library only). If ioctl enumeration yields no addresses at all,

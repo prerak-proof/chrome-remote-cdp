@@ -18,13 +18,14 @@ Usage:
       [--cdp-url http://127.0.0.1:19222] [--timeout 120] \
       [--include-restart]
 
-On the deployed NAS the CDP/control host ports are published only
-on the tailnet address (see docker-compose.yaml), so pass it
-explicitly there, e.g. --control-url http://100.x.x.x:19224
---cdp-url http://100.x.x.x:19222 (the current address is in the
-stack .env as TAILNET_IP). The loopback defaults match the
-pre-deploy state (no .env yet: compose publishes on 127.0.0.1) and
-local test harnesses that run the controller directly.
+On the deployed NAS the CDP/control listeners bind the host's
+Tailscale address and host loopback (host networking; see
+README.md). The loopback defaults below therefore work on the NAS
+itself and in local test harnesses that run the controller
+directly; from another tailnet device, pass the NAS's Tailscale
+address explicitly, e.g. --control-url http://100.x.x.x:19224
+--cdp-url http://100.x.x.x:19222 (read the current address from
+/health's `tailscale` block, via loopback on the NAS).
 Python 3 standard library only. Exit code 0 = all checks passed.
 """
 
@@ -96,19 +97,35 @@ def main():
           health.get("code_source") in ("baked", "live"),
           f"code_source={health.get('code_source')} "
           f"ref={health.get('code_ref')} sha={health.get('code_sha')}")
-    check("health reports tailnet_bind info",
-          "tailnet_bind" in health
-          and "container_interfaces" in health["tailnet_bind"],
-          f"visible_in_container="
-          f"{health.get('tailnet_bind', {}).get('tailnet_address_visible_in_container')}")
+    ts = health.get("tailscale", {})
+    check("health reports tailscale bind state",
+          "tailscale" in health
+          and "cdp_bound" in ts and "control_bound" in ts,
+          f"interface={ts.get('interface')} address={ts.get('address')} "
+          f"cdp_bound={ts.get('cdp_bound')} control_bound={ts.get('control_bound')}")
+    if ts.get("address"):
+        check("tailscale listeners bound when an address exists",
+              ts.get("cdp_bound") is True
+              and ts.get("control_bound") is True)
 
     # 2. Park via the control port.
     try:
         request("POST", control + "/park")
         health = wait_chromium_state(control, "parked", args.timeout)
         check("POST /park parks Chromium", True)
-        check("health status is 'parked' after park",
-              health["status"] == "parked", f"status={health['status']}")
+        # Status reads "parked" only when the tailscale listeners
+        # are bound too; on a host with no Tailscale address the
+        # correct overall status is "degraded" (CDP is unreachable
+        # from the tailnet) even though Chromium is parked.
+        if health.get("tailscale", {}).get("address"):
+            check("health status is 'parked' after park",
+                  health["status"] == "parked",
+                  f"status={health['status']}")
+        else:
+            check("health status is 'degraded' after park "
+                  "(no tailscale address on this host)",
+                  health["status"] == "degraded",
+                  f"status={health['status']}")
     except Exception as exc:
         check("POST /park parks Chromium", False, repr(exc))
 

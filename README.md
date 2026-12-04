@@ -10,10 +10,9 @@ signed into Amazon, Yahoo and Monarch.
 This repo replaces the previous hand-built stack (a shell entrypoint
 plus a separate, unsupervised CDP proxy process, maintained by
 in-place patches inside the running container). Everything lives
-here now — image build, controller, compose, deploy tooling, and
-this doc. There is no in-place patching maintenance mode: code
-updates arrive through the repo and the `refresh_code` mechanism
-described below.
+here now — image build, controller, compose, and this doc. There is
+no in-place patching maintenance mode: code updates arrive through
+the repo and the `refresh_code` mechanism described below.
 
 > **Deployment gate:** nothing in this repo gets deployed to the NAS
 > without Prerak's explicit go.
@@ -35,18 +34,16 @@ the **controller** (Python 3, standard library only) is PID 1 and
 owns every lifecycle:
 
 ```
-  host                                   container (ai-bridge net)
-  -----------------        +--------------------------------------+
-  nas:6082  (noVNC)  ----> | websockify :6080 -> x11vnc :5900     |
-  100.x:19222 (CDP)  ----> | controller (PID 1)                   |
-  100.x:19224 (ctl)  ----> |   |- CDP proxy thread      :9222     |
-                           |   |- control server thread :9224     |
-                           |   |- supervisor thread               |
-                           |   |- children: Xvfb :99, openbox,    |
-                           |      x11vnc, websockify, Chromium    |
-                           |      (backend CDP :9223, internal)   |
-                           | /config/profile  (volume, persists)  |
-                           +--------------------------------------+
+  host network namespace (network_mode: host — no Docker publishes)
+  +---------------------------------------------------------------+
+  | <tailscale-ip>:19222  CDP proxy --------+                     |
+  | <tailscale-ip>:19224  control/health ---+-- controller (PID 1)|
+  | 127.0.0.1:19222/19224 (same, on-box) ---+   |- supervisor     |
+  | 0.0.0.0:6082   noVNC -> websockify -> x11vnc :15900 (loopback)|
+  | Chromium backend CDP :9223 (loopback only, via the proxy)     |
+  | children: Xvfb :99, openbox, x11vnc, websockify, Chromium     |
+  | /config/profile  (volume, persists)                           |
+  +---------------------------------------------------------------+
         Docker restart policy (unless-stopped) = watchdog
 ```
 
@@ -66,15 +63,15 @@ owns every lifecycle:
   outage it accepted connections and dropped them instantly, and
   diagnosis took screenshots and guesswork.)
 - **CDP proxy.** Integrated into the controller process (threads,
-  not a process). Listens on container port 9222. A connection wakes
-  Chromium if it is parked, waits up to 120s for the backend, then
-  pipes bytes both ways. Chromium's own CDP port, 9223, is
-  container-internal and never published.
+  not a process). A connection wakes Chromium if it is parked, waits
+  up to 120s for the backend, then pipes bytes both ways. Chromium's
+  own CDP port, 9223, binds host loopback only and is reachable only
+  through the proxy.
 - **Chromium lifecycle.** Chromium starts on container boot. It is
   parked after `IDLE_SECONDS` (default 900 = 15 minutes) with no
-  established connection to the CDP backend (9223) or VNC (5900) and
-  no active proxy session; established connections are detected by
-  parsing `/proc/net/tcp`. It wakes on a CDP proxy connection, on
+  established connection to the CDP backend (9223) or VNC (15900)
+  and no active proxy session; established connections are detected
+  by parsing `/proc/net/tcp`. It wakes on a CDP proxy connection, on
   `POST /launch`, or when a VNC viewer connects. Logins persist in
   the profile on the volume across parks, restarts and recreates.
   The 15-minute park exists because the Atom CPU is slow and
@@ -87,52 +84,60 @@ owns every lifecycle:
 
 ### Networking
 
-The container joins the external **`ai-bridge`** Docker network —
-the house pattern, the same as the other NAS MCP stacks (see the
-Yahoo Portfolios MCP compose file). Inside the container, listeners
-bind 0.0.0.0 as in the old stack. The host-side publishing is where
-the security lives, and it is set up at deploy time:
+The container uses **host networking** (`network_mode: host` in
+compose). There are no Docker port publishes and the container joins
+no Docker network — so there is no publish for Docker to program,
+and the failure class that wedged the old stack on 2026-12-03 (a
+specific-IP publish failing at endpoint-programming time and taking
+all container networking down with it) does not exist here.
 
-- `deploy.sh` discovers the NAS's tailnet IPv4 address **on the
-  box** (the `tailscale` CLI if present, else
-  `discover_tailnet_ip.py`, a stdlib Python script that enumerates
-  interfaces and selects the address in Tailscale's CGNAT range
-  `100.64.0.0/10`) and writes it into the stack's `.env` as
-  `TAILNET_IP`. No address is hardcoded anywhere in compose or code.
-- Compose publishes the CDP proxy and the control port bound to
-  that address only:
-  `"${TAILNET_IP:-127.0.0.1}:19222:9222"` and
-  `"${TAILNET_IP:-127.0.0.1}:19224:9224"`.
-- The `127.0.0.1` default is the fail-safe for when `.env` has not
-  been generated yet (for example, someone presses Up in Dockge
-  directly): loopback always exists, so it can never wedge Docker's
-  endpoint programming, and CDP stays unexposed until `deploy.sh`
-  supplies the real tailnet IP.
-- If discovery finds **no** 100.x address, `deploy.sh` fails
-  closed: loud error, stack not started. It never falls back to a
-  wildcard publish for CDP.
-- noVNC stays a plain wildcard publish, `"6082:6080"`,
-  password-protected — the same as before; it worked throughout
-  the 2026-12-03 outage.
+Because the container shares the host's network namespace, **every
+listener's bind address is explicit in the controller**, and the
+controller itself is the security gate:
 
-**`deploy.sh` is the documented start path.** A plain Dockge
-recreate with a stale `.env` is the one path that can reintroduce a
-stale bind (see SECURITY for the residual risk), so: start with
-`deploy.sh`, and re-run it after any tailnet IP change.
+- The controller **discovers the host's Tailscale IPv4 address
+  in-process, by interface**: it enumerates the host's interfaces
+  (interfaces named `tailscale*` preferred, else any address in
+  Tailscale's CGNAT range `100.64.0.0/10`). The address is never
+  configured anywhere — no env var, no `.env` line, nothing
+  hardcoded.
+- **CDP proxy (19222) and control (19224) bind only to that
+  discovered address, plus `127.0.0.1`** (host loopback: on-box
+  testing and the compose healthcheck; reachable only from the NAS
+  itself). Never wildcard — CDP does not exist on the LAN.
+- The discovery is **re-scanned every 10 seconds**. If the address
+  appears, changes, or disappears, the tailscale listeners bind,
+  rebind, or unbind accordingly — logged each time — with no
+  container restart. If Tailscale is not up yet, those listeners
+  simply stay down while everything else runs, and `/health`
+  reports the state as `degraded` (see the Control API).
+- **noVNC binds `0.0.0.0:6082`** — Prerak's eyes, password-protected,
+  reachable from LAN and tailnet, as the old wildcard 6082 publish
+  was.
+- **x11vnc (15900) and Chromium's backend CDP (9223) bind host
+  loopback only.** VNC uses a nonstandard port so it cannot collide
+  with anything else on the host.
+
+The standalone `discover_tailnet_ip.py` in this repo performs the
+same address selection on the host; it is an operator diagnostic
+(run it on the NAS to see what the controller should discover),
+not part of the run path.
 
 ## Ports
 
-| Host publish | Container port | What |
-|---|---|---|
-| `<nas>:6082` (wildcard) | 6080 | noVNC web desktop (Prerak's eyes), password-protected |
-| `<tailnet-ip>:19222` | 9222 | CDP proxy (Rocky's hands) |
-| `<tailnet-ip>:19224` | 9224 | Control/health API |
-| — | 9223 | Chromium's real CDP, container-internal |
-| — | 5900 | x11vnc, container-internal |
+All ports are host ports (host networking — nothing is published).
 
-(6080 and 6081 were already taken on the NAS, hence host 6082 for
-noVNC. The current tailnet address is whatever `deploy.sh` last
-wrote into the stack `.env`; at the time of writing the NAS's
+| Bind | Port | What |
+|---|---|---|
+| `<tailscale-ip>` + `127.0.0.1` | 19222 | CDP proxy (Rocky's hands) |
+| `<tailscale-ip>` + `127.0.0.1` | 19224 | Control/health API |
+| `0.0.0.0` | 6082 | noVNC web desktop (Prerak's eyes), password-protected |
+| `127.0.0.1` | 9223 | Chromium's real CDP, via the proxy only |
+| `127.0.0.1` | 15900 | x11vnc, via websockify only |
+
+(6080 and 6081 were already taken on the NAS, hence 6082 for noVNC.
+The tailscale address is whatever the controller currently reports
+in `/health`'s `tailscale` block; at the time of writing the NAS's
 tailnet address is 100.82.146.46, as an example only — it is not
 configured anywhere.)
 
@@ -141,35 +146,34 @@ configured anywhere.)
 Nothing here deploys without Prerak's go — see the gate note at the
 top. When he gives it:
 
-1. Get this repo onto the NAS stack directory (clone it, or copy the
-   repo contents). House convention: directory, compose project,
-   service and container are all named `nas-chrome`. The `ai-bridge`
-   external network must exist on the NAS (it already does — the
-   other MCP stacks use it).
-2. Set `VNC_PASSWORD` in the stack's `.env` file (copy
-   `.env.example`; or use Dockge's environment editor). NAS-side
+1. Check this repo out in the NAS stack directory (clone it, or
+   copy the repo contents) — the stack runs from the checkout,
+   like the other NAS stacks. House convention: directory,
+   compose project, service and container are all named
+   `nas-chrome`. Host-network stacks work in Dockge / Container
+   Manager as-is; no external network needs to exist.
+2. Create the checkout's `.env` file (copy `.env.example`; or use
+   Dockge's environment editor) and set `VNC_PASSWORD` — NAS-side
    only; never commit it, never send it anywhere. Letters, digits
    and simple symbols. Optionally set `IDLE_SECONDS` and
-   `CHROME_REF`.
-3. Start the stack with the deploy script, **not** Dockge's Up
-   button:
+   `CHROME_REF`. That is the whole configuration: there is no
+   address to set, the controller discovers the Tailscale address
+   itself.
+3. Start the stack from the checkout:
    ```sh
-   ./deploy.sh
+   docker compose up -d --build
    ```
-   It discovers the tailnet IP, writes `TAILNET_IP` into `.env`
-   (preserving `VNC_PASSWORD` and any other lines), and runs
-   `docker compose up -d`. First start builds the image on the NAS
-   (Debian + Chromium from apt; slow on the Atom, once). If it
-   prints the fail-closed error, Tailscale is not up on the NAS —
-   fix that and re-run.
+   (or Dockge's Up button). First start builds the image on the
+   NAS (Debian + Chromium from apt; slow on the Atom, once).
 4. Verify before calling it done:
-   - `curl http://<tailnet-ip>:19224/health` — every layer
-     reported; status `ok` once Chromium is up.
-   - `ss -tlnp | grep -E '19222|19224'` on the NAS shows both ports
-     bound to the tailnet address only. (The controller cannot
-     verify the host-side bind from inside the container — see
-     `tailnet_bind` under the Control API — so this host-side check
-     is part of deployment verification, done by whoever deploys.)
+   - `curl http://127.0.0.1:19224/health` on the NAS — every layer
+     reported; the `tailscale` block shows the discovered address
+     with `cdp_bound` and `control_bound` true; status `ok` once
+     Chromium is up.
+   - `curl http://<tailscale-ip>:19224/health` from another
+     tailnet device — answers; and `ss -tlnp | grep -E '19222|19224'`
+     on the NAS shows both ports bound to the tailscale address
+     and loopback only, never `0.0.0.0`.
    - Open `http://<nas>:6082/vnc.html`, enter the VNC password,
      confirm Chromium is on screen.
    - Tell Rocky it's up; he verifies the CDP side through the
@@ -183,18 +187,13 @@ The existing profile volume is reused as-is: the compose file mounts
 the same `/volume2/PRERAK/nas-chrome/config` at `/config`, and the
 profile directory is `/config/profile`, exactly as in the old stack.
 
-Dockge note: the stack remains visible/managable in Dockge, and
-`.env` lives in the stack directory where Dockge expects it. Just
-remember the rule above — start (and restart after network
-changes) via `deploy.sh`, because Dockge's Up uses whatever
-`TAILNET_IP` is already in `.env`.
-
 ## Control API
 
-Base URL: `http://<tailnet-ip>:19224`. All responses are JSON.
+Base URL: `http://<tailscale-ip>:19224` from the tailnet, or
+`http://127.0.0.1:19224` on the NAS itself. All responses are JSON.
 `GET /health` always returns HTTP 200 when the controller is alive —
 `parked` is a healthy state, so callers (and the compose
-healthcheck, which runs inside the container) read the `status`
+healthcheck, which runs against host loopback) read the `status`
 field rather than treating a stopped Chromium as an outage.
 
 ### `GET /health` (also `GET /`)
@@ -212,9 +211,9 @@ call:
   "xvfb":    {"running": true, "pid": 12, "display": ":99",
               "socket_present": true},
   "openbox": {"running": true, "pid": 20},
-  "vnc":     {"running": true, "pid": 21, "port": 5900,
+  "vnc":     {"running": true, "pid": 21, "port": 15900,
               "port_accepting": true},
-  "novnc":   {"running": true, "pid": 22, "port": 6080,
+  "novnc":   {"running": true, "pid": 22, "port": 6082,
               "port_accepting": true},
   "chromium": {"state": "running | parked | starting | failed",
                "pid": 34, "idle_seconds": 12.0,
@@ -222,14 +221,14 @@ call:
                "log_tail": []},
   "cdp_backend": {"port": 9223, "accepting": true,
                   "browser": "Chrome/..."},
-  "cdp_proxy":   {"listening": true, "port": 9222,
+  "cdp_proxy":   {"listening": true, "port": 19222,
+                  "binds": ["100.x.x.x", "127.0.0.1"],
                   "active_sessions": 0},
-  "control":     {"listening": true, "port": 9224},
-  "tailnet_bind": {
-      "container_interfaces": [{"interface": "eth0",
-                                "address": "172.x.x.x"}],
-      "tailnet_address_visible_in_container": null,
-      "host_publish_visible_from_container": false},
+  "control":     {"listening": true, "port": 19224,
+                  "binds": ["100.x.x.x", "127.0.0.1"]},
+  "tailscale":   {"interface": "tailscale0",
+                  "address": "100.x.x.x",
+                  "cdp_bound": true, "control_bound": true},
   "profile_lock": "none | stale-cleared | held-by-running-chromium",
   "last_lock_recovery": null,
   "code_source": "baked | live",
@@ -240,22 +239,25 @@ call:
 ```
 
 Reading it: `status` is `ok` only when infrastructure is up,
-Chromium is `running` and the backend accepts; `parked` when
-infrastructure is up and Chromium is intentionally parked;
-`degraded` for everything else (starting, failed, a dead layer).
-`chromium.failure` and `chromium.log_tail` are populated only in the
-`failed` state.
+Chromium is `running`, the backend accepts, **and** the tailscale
+listeners are bound; `parked` when all of that holds and Chromium
+is intentionally parked; `degraded` for everything else (starting,
+failed, a dead layer, or **no Tailscale address bound** — CDP and
+control are then unreachable from the tailnet, which is a real
+degradation, while the loopback listeners keep the stack
+diagnosable from the NAS itself). `chromium.failure` and
+`chromium.log_tail` are populated only in the `failed` state.
 
-`tailnet_bind` is deliberately factual and limited: it reports the
-**container's own** interface addresses and whether a 100.x address
-is visible in-container. On a bridge network it normally is **not**
-— the tailnet address lives on the host, and the publish that binds
-it is a host-side Docker construct the controller cannot see. The
-controller does not claim to verify the host-side bind; verifying
-it is a deployment step on the NAS (`ss -tlnp`, step 4 above).
+The `tailscale` block is the controller's actual listener state,
+not a claim about configuration: `interface`/`address` are what
+the in-process discovery currently finds on the host, and
+`cdp_bound`/`control_bound` are whether each listener is really
+bound to that address right now. If they disagree with
+expectations, run `python3 discover_tailnet_ip.py` on the NAS to
+see the same selection from the host side.
 
 ```sh
-curl -s http://<tailnet-ip>:19224/health
+curl -s http://<tailscale-ip>:19224/health
 ```
 
 ### `POST /launch` (alias `POST /wake`)
@@ -325,12 +327,12 @@ Security notes for refresh are in [SECURITY](#security).
 
 - Chromium starts on container boot.
 - Park: after `IDLE_SECONDS` (default 900) with no established TCP
-  connection to 9223 or 5900 and no active CDP proxy session, the
+  connection to 9223 or 15900 and no active CDP proxy session, the
   controller terminates Chromium (SIGTERM, then SIGKILL after 5s,
   plus any leftover processes still holding the debugging port).
   Xvfb, VNC, noVNC, the proxy and the control server stay up — they
   are tiny; Chromium is the expensive part on the Atom.
-- Wake: a connection to the CDP proxy (9222), `POST /launch`, or a
+- Wake: a connection to the CDP proxy (19222), `POST /launch`, or a
   VNC viewer connecting. Wake after park is a cold start; on the
   Atom that can take tens of seconds. The proxy waits up to 120s
   for the backend before dropping the waking connection.
@@ -364,17 +366,18 @@ controller as a designed lifecycle mechanism:
 ## Configuration
 
 All configuration is environment variables (compose or `.env`); see
-`.env.example`.
+`.env.example`. There is deliberately **no address configuration**:
+the Tailscale address is discovered by the controller at runtime.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VNC_PASSWORD` | (empty) | x11vnc password. Empty = no password + a warning in the log. NAS-side only. |
-| `TAILNET_IP` | (written by deploy.sh) | Host tailnet address the CDP/control ports publish on. Never hand-edit; re-run `deploy.sh` to refresh it. |
 | `IDLE_SECONDS` | 900 | Idle time before Chromium parks. |
 | `CHROME_REF` | `refs/heads/main` | Repo ref the bootstrap fetches on a refresh. |
-| `CDP_ALLOW_CIDRS` | (empty) | EXPERIMENTAL, not reliable here — see SECURITY. Optional in-controller source allowlist for 9222/9224. |
+| `CDP_ALLOW_CIDRS` | (empty) | Optional source allowlist for the CDP/control listeners (loopback always allowed). Meaningful under host networking (source IPs are real); the bind itself is the primary gate — see SECURITY. |
 | `PROFILE_DIR` | `/config/profile` | Chromium user-data dir. |
-| `CDP_PROXY_PORT` / `CDP_BACKEND_PORT` / `CONTROL_PORT` / `VNC_PORT` / `NOVNC_PORT` | 9222 / 9223 / 9224 / 5900 / 6080 | Container ports (overrides are for local testing; leave alone on the NAS). |
+| `CDP_PROXY_PORT` / `CONTROL_PORT` / `NOVNC_PORT` / `VNC_PORT` / `CDP_BACKEND_PORT` | 19222 / 19224 / 6082 / 15900 / 9223 | Host ports (overrides are for local testing and collision avoidance; leave alone on the NAS unless a port is taken). |
+| `RESCAN_SECONDS` | 10 | How often the controller re-scans the host interfaces for the Tailscale address. |
 | `CHROMIUM_BIN` | `chromium` | Chromium executable name. |
 | `CHROME_ARCHIVE_URL` | (empty) | Exact archive URL override for refresh (test/ops knob). |
 
@@ -383,44 +386,49 @@ All configuration is environment variables (compose or `.env`); see
 - **Logs:** `docker logs nas-chrome` (Dockge shows the same). The
   controller logs every child start/exit/restart, every park/wake
   with its reason, every lock recovery, every allowlist rejection,
-  and every restart/refresh exit request, with UTC timestamps. The
+  every tailscale bind/unbind/rebind with the address, and every
+  restart/refresh exit request, with UTC timestamps. The
   bootstrap logs which code it exec'd and why. Chromium's own output
   goes to `/tmp/chromium.log` inside the container; its tail is
   included in `/health` when Chromium is in the `failed` state.
 - **Is it healthy?** One call:
-  `curl -s http://<tailnet-ip>:19224/health`. Read `status` first,
-  then the layer that disagrees. Compare with the old world: no
-  screenshots, no guessing which side process died.
-- **Start / restart the stack:** `./deploy.sh` (it refreshes
-  `TAILNET_IP` first, every time). **Re-run it** after the host's
-  tailnet address changes, and after any Container Manager /
-  Docker daemon restart that happened while Tailscale was down —
-  that is the recovery for the residual race in SECURITY.
+  `curl -s http://<tailscale-ip>:19224/health` from the tailnet, or
+  `curl -s http://127.0.0.1:19224/health` on the NAS itself. Read
+  `status` first, then the layer that disagrees. If `status` is
+  `degraded` and everything else is up, check the `tailscale`
+  block: no address bound means Tailscale is down on the NAS (or
+  has no 100.x address) — bring it up and the listeners bind on
+  their own within ~10 seconds; compare with
+  `python3 discover_tailnet_ip.py` on the NAS. Compare with the
+  old world: no screenshots, no guessing which side process died.
+- **Start / restart the stack:** `docker compose up -d` in the
+  checkout (or Dockge). There is nothing network-related to
+  configure or refresh — the controller discovers the address on
+  every start and keeps discovering while it runs.
 - **Bounce the stack remotely:** `POST /restart`. A plain container
-  restart in Dockge also works once `.env` is current; the
-  controller shuts children down on SIGTERM, and on the way back up
-  it clears stale X locks and recovers the profile lock unattended.
+  restart in Dockge also works; the controller shuts children down
+  on SIGTERM, and on the way back up it clears stale X locks and
+  recovers the profile lock unattended.
 - **Deploy new controller code:** push to the repo, then
   `POST /refresh_code`. Verify with `/health`: `code_source: live`
   and the new `code_sha`. No NAS visit, no image rebuild.
-- **Recreate the container:** safe at any time **via deploy.sh**
-  (a Dockge recreate reuses the existing `.env` — fine if the
-  tailnet address hasn't changed, stale if it has). The profile
-  volume is untouched by a recreate. Note a recreate also wipes
-  `/app-live`, so the container comes up on the baked code until
-  the next refresh.
+- **Recreate the container:** safe at any time (compose/Dockge).
+  The profile volume is untouched by a recreate. Note a recreate
+  also wipes `/app-live`, so the container comes up on the baked
+  code until the next refresh.
 - **Profile backup:** the whole login state is the directory
   `/volume2/PRERAK/nas-chrome/config` on the NAS. Copy it while the
   container is stopped (or accept a possibly-inconsistent copy while
   running). Restore = put the directory back and start the stack
-  (via `deploy.sh`).
+  (`docker compose up -d` in the checkout).
 - **Force Chromium up/down now:** `POST /launch` / `POST /park`.
   To see it, open the noVNC page.
-- **Tests:** unit tests for the discovery logic:
+- **Tests:** unit tests for the discovery and listener logic:
   `python3 -m unittest discover -s tests`. Smoke test against a
-  running container (health, park, wake-on-knock, launch; add
-  `--include-restart` for the restart cycle):
-  `python3 tests/smoke_test.py --control-url http://<tailnet-ip>:19224 --cdp-url http://<tailnet-ip>:19222`
+  running stack (health, park, wake-on-knock, launch; add
+  `--include-restart` for the restart cycle) — loopback URLs work
+  on the NAS itself:
+  `python3 tests/smoke_test.py --control-url http://127.0.0.1:19224 --cdp-url http://127.0.0.1:19222`
 
 ## SECURITY
 
@@ -428,102 +436,102 @@ CDP has **no authentication**: anyone who can open a connection to
 port 19222 owns the browser and its logged-in profile. The control
 port (19224) is unauthenticated too — it can launch/park Chromium,
 restart the container, trigger a code refresh, and discloses stack
-state. How the host publishes these ports is therefore the security
-model.
+state. Where those ports **exist** is therefore the security model.
 
-### Chosen design: ai-bridge + deploy-time discovery + specific-IP publish
+### Chosen design: host networking, bind only to Tailscale
 
-The container joins the external `ai-bridge` network (the house
-pattern for the NAS stacks). Compose publishes the CDP and control
-ports bound **only** to the host's tailnet address, and that address
-is **discovered on the box at deploy time** by `deploy.sh`
-(`tailscale` CLI, else `discover_tailnet_ip.py`) and written into
-`.env` as `TAILNET_IP`. Nothing is hardcoded — the old compose
-literally contained the address, which is how a stale address could
-be baked into a deploy. Discovery guarantees the address existed on
-the host at the moment the stack was started, and `deploy.sh`
-fails closed (no start, never a wildcard fallback) when no tailnet
-address exists.
+The container runs with `network_mode: host` (Prerak's call,
+2026-12-03) and joins no Docker network; there are no port
+publishes at all. The controller binds the CDP proxy and the
+control server **only** to the host's Tailscale IPv4 address —
+which it discovers itself, in-process, by enumerating the host's
+interfaces — plus host loopback. Consequences:
 
-**Residual risk, stated prominently:** a specific-IP publish can
-still wedge if Docker re-programs the container's endpoints at a
-moment when the tailnet address is not assigned — the scenario is a
-Container Manager / Docker daemon restart while Tailscale is down,
-with `.env` still pointing at the (currently absent) address. That
-is the same failure shape as 2026-12-03. Discovery removes the
-stale/hardcoded-address cause and guarantees deploy-time existence,
-but it does **not** eliminate this restart-time race. The recovery
-is simple and documented: bring Tailscale up, re-run `./deploy.sh`.
-Two things make the residual risk smaller than the old design's:
-the pre-deploy default is loopback (a Dockge Up before the first
-`deploy.sh` run cannot wedge anything), and the recovery path is
-one script, not a hand-diagnosis.
+- **CDP does not exist on the LAN.** There is no listener on the
+  NAS's LAN address for CDP or control, at any moment, in any
+  state. When Tailscale is down there is no tailscale listener
+  either — the failure mode is absence, not exposure.
+- **There is no Docker publish to wedge.** The 2026-12-03 outage
+  was Docker failing to program a specific-IP publish and taking
+  all container networking down. With no publishes, endpoint
+  programming for this stack does not exist.
+- **The address is never configured anywhere.** No env var, no
+  `.env` line, no hardcoded value that can go stale. Discovery is
+  re-run every 10 seconds for the life of the container, so an
+  address that appears later (Tailscale starting after the
+  container) or changes is picked up automatically.
+
+**Host-networking tradeoffs, stated honestly:**
+
+- The container **shares the host's network namespace**. Its
+  loopback binds *are* the host's loopback binds (that is how the
+  healthcheck and on-box diagnosis work), and anything in the
+  container that bound a wildcard would be listening on the host's
+  interfaces. That is why every listener's bind is explicit in the
+  controller — CDP/control: tailscale + loopback; backend and VNC:
+  loopback; noVNC: wildcard, deliberately, password-protected —
+  and why `/health` reports the actual binds so they are auditable
+  in one call.
+- **Port collisions are the operator's problem.** The container's
+  ports are host ports. The defaults (19222, 19224, 6082, 15900,
+  9223) were chosen to avoid what is already on the NAS (VNC moved
+  to the nonstandard 15900 for exactly this reason), and every one
+  of them is env-tunable if the host grows a conflict.
+- Any process on the host can reach the loopback binds — that is
+  what loopback means on a single-user NAS, and it is the same
+  trust the old stack placed in the NAS itself.
 
 Also standing:
 
-- **noVNC on 6082** is published wildcard, as before, reachable from
-  LAN and tailnet. It is protected by `VNC_PASSWORD`. Set a real
-  one. It worked throughout the outage precisely because wildcard
-  binds don't depend on address assignment.
+- **noVNC on 6082** binds wildcard, reachable from LAN and
+  tailnet. It is protected by `VNC_PASSWORD`. Set a real one.
 - **Never port-forward 19222, 19224 or 6082 on the router**, and do
   not put them behind Tailscale Funnel.
-- **`CDP_ALLOW_CIDRS` is experimental and NOT reliable here.** It is
-  an optional in-controller source allowlist for the CDP/control
-  ports, kept from an earlier design. Under Docker published-port
-  NAT, the source IP the container sees is typically the bridge
-  gateway, not the real client — proven on this NAS with the Squid
-  stack, where every external client presents as the bridge
-  address. An allowlist keyed on the real client range would
-  therefore either block everyone or no one. The specific-IP
-  publish above is the real gate; do not treat the allowlist as a
-  control.
+- **`CDP_ALLOW_CIDRS`** is an optional in-controller source
+  allowlist for the CDP/control listeners. Under host networking
+  the source IP the controller sees is the real client address
+  (no Docker NAT in between), so unlike the old published-port
+  design this list is meaningful — but it remains an extra, not
+  the gate. The bind is the gate.
 - **Code refresh trust boundary.** `POST /refresh_code` makes the
   container download and run code from this repo at `CHROME_REF`.
   Anyone who can reach the control port can trigger a refresh or a
   restart — that is the same trust boundary as CDP itself
-  (tailnet-bound only), and it is why the control port must never
-  be exposed beyond it. A compromised repo ref would be remote
-  code execution in the container: the ref is pinned by env
+  (tailnet + host loopback only), and it is why the control port
+  must never be bound beyond it. A compromised repo ref would be
+  remote code execution in the container: the ref is pinned by env
   (default `refs/heads/main`), the repo is Prerak's, and fetches go
   over HTTPS from GitHub. Treat push access to this repo as root
   access to this container, because it is.
 
 ### Alternatives evaluated
 
-- **Host networking — rejected (Prerak's call).** Would have let
-  the controller bind the discovered tailnet address directly, with
-  no Docker publish at all. Rejected in favor of the house
-  ai-bridge pattern used by every other NAS stack.
-- **Wildcard CDP publish — rejected.** Tailscaled does forward
-  tailnet traffic to wildcard binds (proven during the outage),
-  but a wildcard CDP publish also exposes unauthenticated CDP on
-  the LAN at the NAS's LAN IP. Unacceptable for a
-  profile-owning protocol when a narrower option exists.
-- **Loopback-only publish as the final state — rejected.** Rocky's
-  connections arrive via the NAS's tailnet IP; loopback-only would
-  make CDP unreachable for its actual user. Loopback is used only
-  as the pre-deploy default in compose.
-- **Hardcoded specific-IP publish (the old design) — superseded.**
-  Same publish shape as the chosen design, but with the address
-  written into the compose file by hand. The chosen design keeps
-  the shape and removes the hardcoded/stale address via discovery.
-  Its wedge failure (2026-12-03) is the residual risk documented
-  above.
-- **Tailscale inside the container / Tailscale Serve — rejected
-  for v1.** Adds a second network identity, its own auth state,
-  and another daemon to supervise on an Atom NAS, to solve a
-  problem deploy-time discovery mostly solves.
+- **Bridge network + specific-IP publish of the tailnet address —
+  superseded.** That was both the original stack and an interim
+  design of this rebuild (address in `.env`, discovered on the
+  box). It carries the 2026-12-03 wedge class: Docker can fail to
+  program the publish when the address is not assigned, taking
+  all container networking down. Prerak's host-networking call
+  removes the publish entirely.
+- **Tailscale inside the container — not chosen.** A second
+  Tailscale identity, its own auth state to manage, and another
+  daemon to supervise, to give the *container* an address — when
+  the goal is to bind the *host's* existing address.
+- **Wildcard CDP bind — rejected.** It would put unauthenticated,
+  profile-owning CDP on the LAN at the NAS's LAN IP. The chosen
+  design never binds CDP to a LAN-reachable address.
 
 ### Standing rules
 
 - `VNC_PASSWORD` is set on the NAS only (stack `.env`), never
   committed to this (public) repo, never sent to Rocky.
 - No secrets of any kind in this repo.
-- `TAILNET_IP` in `.env` is machine-written by `deploy.sh`. If it
-  ever disagrees with the host's actual tailnet address, re-run
-  `deploy.sh` — do not hand-edit it.
-- If `ss -tlnp` on the NAS ever shows 19222/19224 bound to anything
-  other than the tailnet address (or loopback, pre-deploy), treat
+- There is no address configuration to keep in sync — if the
+  controller's discovered address ever looks wrong, the evidence
+  is `/health`'s `tailscale` block and
+  `python3 discover_tailnet_ip.py` on the NAS.
+- If `ss -tlnp` on the NAS ever shows 19222/19224 bound to
+  anything other than the tailscale address and loopback, treat
   CDP as exposed and stop the stack until it's understood.
 
 ## History
@@ -543,8 +551,15 @@ Also standing:
   hand. The CDP proxy's silent failure mode made diagnosis slow.
 - This rebuild: controller as PID 1 owning supervision, the CDP
   proxy and the control/health port; lock recovery built in;
-  ai-bridge networking with the tailnet address discovered at
-  deploy time by `deploy.sh` (nothing hardcoded, fail-closed);
   `POST /restart` and bootstrap `refresh_code` so Rocky can bounce
   and update the stack remotely; everything in this repo, nothing
-  patched in place.
+  patched in place. The networking went through three interim
+  shapes the same day (a `deploy.sh` that discovered the address
+  into `.env`; then a set-once `.env` address on the house
+  `ai-bridge` network) before the final decision below.
+- 2026-12-03 (evening): final networking decision (Prerak): **host
+  networking, bind only to Tailscale.** The container uses
+  `network_mode: host`, joins no Docker network, and publishes
+  nothing; the controller discovers the host's Tailscale address
+  in-process and binds CDP/control to it (plus loopback), re-
+  scanning every 10 seconds. No address is configured anywhere.
