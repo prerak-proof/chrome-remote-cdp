@@ -49,7 +49,7 @@ services:
       # that as "LocalAPI unavailable" and falls back to
       # interface-only reporting, exactly as before this mount
       # existed.
-      - ${TAILSCALE_SOCKET_HOST:-/var/packages/Tailscale/var/tailscaled.sock}:/var/run/tailscale/tailscaled.sock:ro
+      - ${TAILSCALE_SOCKET_HOST:-/volume2/@appdata/Tailscale/tailscaled.sock}:/var/run/tailscale/tailscaled.sock:ro
     shm_size: "1gb"
     restart: unless-stopped
     healthcheck:
