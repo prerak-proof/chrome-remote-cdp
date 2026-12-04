@@ -434,7 +434,7 @@ the Tailscale address is discovered by the controller at runtime.
 | `PROFILE_DIR` | `/config/profile` | Chromium user-data dir. |
 | `CDP_PROXY_PORT` / `CONTROL_PORT` / `NOVNC_PORT` / `VNC_PORT` / `CDP_BACKEND_PORT` | 19222 / 19224 / 6082 / 15900 / 9223 | Host ports (overrides are for local testing and collision avoidance; leave alone on the NAS unless a port is taken). |
 | `RESCAN_SECONDS` | 10 | How often the controller re-scans the host interfaces for the Tailscale address and re-reads the tailscaled LocalAPI. |
-| `TAILSCALE_SOCKET_HOST` | `/var/packages/Tailscale/etc/tailscaled.sock` | Compose-side: host path of tailscaled's LocalAPI socket, mounted read-only into the container. Set to `/var/run/tailscale/tailscaled.sock` on generic Linux. |
+| `TAILSCALE_SOCKET_HOST` | `/var/packages/Tailscale/var/tailscaled.sock` | Compose-side: host path of tailscaled's LocalAPI socket, mounted read-only into the container. Set to `/var/run/tailscale/tailscaled.sock` on generic Linux. |
 | `TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | In-container path of the LocalAPI socket the controller reads. |
 | `CHROMIUM_BIN` | `chromium` | Chromium executable name. |
 | `CHROME_ARCHIVE_URL` | (empty) | Exact archive URL override for refresh (test/ops knob). |
