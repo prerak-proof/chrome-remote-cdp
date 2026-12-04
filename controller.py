@@ -44,9 +44,19 @@ controller itself is the security gate:
   - x11vnc (15900) and Chromium's CDP backend (9223) bind host
     loopback only.
 
-/health reports the tailscale discovery and listener state
-factually (the `tailscale` block): interface, address, and
-whether each of CDP/control is actually bound to it.
+/health reports the tailscale state factually (the `tailscale`
+block): the interface-discovered address and listener state, the
+health mode (interface | userspace | down | unknown), and the
+LocalAPI backend state when the tailscaled socket is available.
+
+Tailscale has a second shape: on DSM it runs in
+userspace-networking mode -- no tailscale interface and no host
+100.x address at all. tailscaled is still up, and its netstack
+forwards tailnet connections to the host's loopback listeners, so
+the loopback binds above are the delivery path. The controller
+reads tailscaled's own state via its LocalAPI (Unix socket,
+mounted read-only by compose) so /health can report that shape
+(mode "userspace") instead of reading degraded forever.
 
 Lock recovery is part of the lifecycle, by design:
   - Before every Xvfb start (with no Xvfb running), stale
@@ -102,6 +112,10 @@ CONTROL_PORT = env_int("CONTROL_PORT", 19224)
 VNC_PORT = env_int("VNC_PORT", 15900)
 NOVNC_PORT = env_int("NOVNC_PORT", 6082)
 RESCAN_SECONDS = env_int("RESCAN_SECONDS", 10)
+# In-container path of tailscaled's LocalAPI Unix socket (compose
+# mounts the host's socket here, read-only).
+TAILSCALE_SOCKET = os.environ.get("TAILSCALE_SOCKET",
+                                  "/var/run/tailscale/tailscaled.sock")
 CHROMIUM_BIN = os.environ.get("CHROMIUM_BIN", "chromium")
 CHROMIUM_LOG = os.environ.get("CHROMIUM_LOG", "/tmp/chromium.log")
 BACKEND_WAIT_SECONDS = env_int("BACKEND_WAIT_SECONDS", 120)
@@ -243,6 +257,125 @@ def bind_transition(current, desired):
     if desired is None:
         return "unbind"
     return "rebind"
+
+
+# ------------------------------------------------- tailscale localapi
+# Second source of Tailscale state: tailscaled's LocalAPI, an HTTP
+# API served over a Unix socket (compose mounts the host's socket
+# read-only). It exists for the DSM shape: Tailscale on Synology
+# runs in userspace-networking mode, so there is NO tailscale
+# interface and no 100.x address on the host for the discovery
+# above to find -- yet tailscaled is up, and its netstack forwards
+# tailnet connections to the host's loopback listeners, which is
+# where the CDP/control loopback binds answer. Reading the
+# LocalAPI lets /health report that shape honestly (mode
+# "userspace") instead of "degraded" forever. The controller only
+# ever issues GET /localapi/v0/status (a read). See README,
+# SECURITY for the capability note.
+
+LOCALAPI_HOST = "local-tailscaled.sock"
+LOCALAPI_STATUS_PATH = "/localapi/v0/status"
+LOCALAPI_TIMEOUT_SECONDS = 2.0
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection over a Unix domain socket (stdlib only)."""
+
+    def __init__(self, socket_path, timeout):
+        super().__init__(LOCALAPI_HOST, timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._socket_path)
+
+
+def parse_localapi_status(payload):
+    """Pure function: a decoded LocalAPI /status JSON document ->
+    {backend_state, address, dns_name, version}. address is the
+    first Tailscale IPv4 in 100.64.0.0/10 from TailscaleIPs, or
+    None. Self.DNSName has its trailing dot stripped. Anything
+    missing or malformed maps to None fields; never raises."""
+    result = {"backend_state": None, "address": None,
+              "dns_name": None, "version": None}
+    if not isinstance(payload, dict):
+        return result
+    state = payload.get("BackendState")
+    if isinstance(state, str) and state:
+        result["backend_state"] = state
+    ips = payload.get("TailscaleIPs")
+    if isinstance(ips, list):
+        for raw in ips:
+            if not isinstance(raw, str):
+                continue
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if ip.version == 4 and ip in TAILNET_NET:
+                result["address"] = str(ip)
+                break
+    self_node = payload.get("Self")
+    if isinstance(self_node, dict):
+        dns = self_node.get("DNSName")
+        if isinstance(dns, str) and dns:
+            result["dns_name"] = dns.rstrip(".") or None
+    version = payload.get("Version")
+    if isinstance(version, str) and version:
+        result["version"] = version
+    return result
+
+
+def tailscale_mode(interface_addr, localapi):
+    """Pure function: the tailscale health mode.
+
+    interface_addr: the address discovered by interface, or None.
+    localapi: a parse_localapi_status() result, or None when the
+    LocalAPI is unavailable. Returns one of:
+
+      interface -- an interface address was discovered (the TUN
+                   shape); the listeners bind it directly.
+      userspace -- no interface address, but the LocalAPI reports
+                   BackendState "Running" with a Tailscale IPv4
+                   (the DSM shape); delivery is via tailscaled's
+                   netstack forwarding to the loopback listeners.
+      down      -- the LocalAPI answered but tailscaled is not
+                   Running, or has no Tailscale IPv4.
+      unknown   -- no interface address and the LocalAPI is
+                   unavailable; nothing can be said.
+    """
+    if interface_addr is not None:
+        return "interface"
+    if localapi is None:
+        return "unknown"
+    if localapi.get("backend_state") == "Running" \
+            and localapi.get("address") is not None:
+        return "userspace"
+    return "down"
+
+
+def fetch_localapi_status(socket_path=TAILSCALE_SOCKET,
+                          timeout=LOCALAPI_TIMEOUT_SECONDS):
+    """GET the LocalAPI status over the Unix socket; return
+    parse_localapi_status() of the body, or None when the socket
+    is missing/unreadable or the response is not a 200 JSON
+    document. The Host header is mandatory -- tailscaled rejects
+    LocalAPI requests without Host: local-tailscaled.sock (403).
+    Never raises: the supervisor loop must survive a broken or
+    absent tailscaled."""
+    try:
+        conn = _UnixHTTPConnection(socket_path, timeout)
+        conn.request("GET", LOCALAPI_STATUS_PATH,
+                     headers={"Host": LOCALAPI_HOST})
+        resp = conn.getresponse()
+        body = resp.read(1024 * 1024)
+        conn.close()
+        if resp.status != 200:
+            return None
+        return parse_localapi_status(json.loads(body.decode("utf-8")))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- helpers
@@ -867,14 +1000,12 @@ class Stack:
                 "port": CONTROL_PORT,
                 "binds": LISTENERS.binds("control"),
             },
-            # Factual listener state from the ListenerManager: the
-            # host Tailscale address the controller discovered by
-            # interface, and whether CDP/control are actually bound
-            # to it. address null = no Tailscale address on the host
-            # right now; the tailscale listeners are then down (and
-            # the overall status below reads "degraded", because
-            # CDP/control are unreachable from the tailnet), while
-            # the loopback listeners keep the stack diagnosable.
+            # Factual tailscale state from the ListenerManager:
+            # the mode (interface | userspace | down | unknown),
+            # the effective Tailscale address for that mode, and
+            # whether CDP/control are literally bound to an
+            # interface address. See tailscale_mode() and the
+            # README's Control API section for the shapes.
             "tailscale": LISTENERS.info(),
             "profile_lock": lock_status,
             "last_lock_recovery": self.last_lock_recovery,
@@ -883,8 +1014,17 @@ class Stack:
         infra_ok = xvfb_up and data["vnc"]["port_accepting"] \
             and data["novnc"]["port_accepting"]
         ts = data["tailscale"]
-        ts_ok = ts["address"] is not None and ts["cdp_bound"] \
-            and ts["control_bound"]
+        if ts["mode"] == "interface":
+            # TUN shape: healthy means bound to the address itself.
+            ts_ok = ts["cdp_bound"] and ts["control_bound"]
+        elif ts["mode"] == "userspace":
+            # DSM shape: tailscaled forwards tailnet connections
+            # to the loopback listeners, so healthy means those
+            # listeners are up.
+            ts_ok = "127.0.0.1" in data["cdp_proxy"]["binds"] \
+                and "127.0.0.1" in data["control"]["binds"]
+        else:
+            ts_ok = False
         if state == "parked":
             data["status"] = "parked" if (infra_ok and ts_ok) else "degraded"
         elif state == "running" and infra_ok and backend_up and ts_ok:
@@ -1115,6 +1255,12 @@ class ListenerManager:
     address exists, the tailscale listeners stay down, everything
     else runs normally, and the scan keeps retrying -- no crash,
     no wedge.
+
+    rescan() also refreshes the tailscaled LocalAPI state (see
+    fetch_localapi_status), which is what lets /health tell the
+    DSM userspace shape -- no interface address, tailscaled
+    Running, delivery via loopback forwarding -- apart from
+    Tailscale simply being down.
     """
 
     def __init__(self, stack):
@@ -1123,6 +1269,8 @@ class ListenerManager:
         self.listeners = {}  # (service, addr) -> record dict
         self.tailscale_iface = None
         self.tailscale_addr = None
+        self.localapi = None  # last parse_localapi_status(), or None
+        self._ts_state_key = None  # (mode, backend_state) last logged
         self.last_scan = 0.0
 
     # ------------------------------------------------ starts/stops
@@ -1217,15 +1365,34 @@ class ListenerManager:
         return None
 
     def info(self):
-        addr = self.tailscale_addr
+        iface_addr = self.tailscale_addr
         with self.lock:
             keys = set(self.listeners)
-        return {
-            "interface": self.tailscale_iface if addr else None,
-            "address": addr,
-            "cdp_bound": bool(addr) and ("cdp", addr) in keys,
-            "control_bound": bool(addr) and ("control", addr) in keys,
+        mode = tailscale_mode(iface_addr, self.localapi)
+        if mode == "interface":
+            address = iface_addr
+        elif mode == "userspace":
+            address = self.localapi["address"]
+        else:
+            address = None
+        info = {
+            "interface": self.tailscale_iface if iface_addr else None,
+            "address": address,
+            # Literal listener state: in userspace mode nothing is
+            # bound to the Tailscale address (there is no such
+            # address on the host) -- delivery is via_loopback.
+            "cdp_bound": bool(iface_addr)
+                         and ("cdp", iface_addr) in keys,
+            "control_bound": bool(iface_addr)
+                             and ("control", iface_addr) in keys,
+            "mode": mode,
+            "localapi_backend_state":
+                self.localapi.get("backend_state") if self.localapi
+                else None,
         }
+        if mode == "userspace":
+            info["via_loopback"] = True
+        return info
 
     # ------------------------------------------------ lifecycle
 
@@ -1264,7 +1431,33 @@ class ListenerManager:
                         "will retry on the next scan")
         self.tailscale_iface = iface if addr else None
         self.tailscale_addr = addr
+        self.localapi = fetch_localapi_status()
+        self._log_tailscale_state(addr, iface)
         self._sync_flags()
+
+    def _log_tailscale_state(self, iface_addr, iface):
+        """Log tailscale mode / backend-state transitions, once per
+        change (not every scan)."""
+        mode = tailscale_mode(iface_addr, self.localapi)
+        backend = self.localapi.get("backend_state") \
+            if self.localapi else None
+        key = (mode, backend)
+        if key == self._ts_state_key:
+            return
+        self._ts_state_key = key
+        if mode == "interface":
+            detail = f"address {iface_addr} on {iface}"
+        elif mode == "userspace":
+            detail = (f"tailscaled Running, address "
+                      f"{self.localapi['address']} reached via "
+                      f"loopback forwarding (LocalAPI)")
+        elif mode == "down":
+            detail = (f"LocalAPI reports backend state {backend!r} "
+                      f"and there is no interface address")
+        else:
+            detail = ("no interface address and the LocalAPI is "
+                      "unavailable")
+        log(f"tailscale: mode={mode} ({detail})")
 
 
 LISTENERS = ListenerManager(STACK)

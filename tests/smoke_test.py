@@ -26,11 +26,16 @@ directly; from another tailnet device, pass the NAS's Tailscale
 address explicitly, e.g. --control-url http://100.x.x.x:19224
 --cdp-url http://100.x.x.x:19222 (read the current address from
 /health's `tailscale` block, via loopback on the NAS).
+
+If the environment variable FAKE_LOCALAPI is set, the harness is
+running a fake tailscaled LocalAPI in the DSM userspace shape and
+the smoke test additionally expects mode "userspace" in /health.
 Python 3 standard library only. Exit code 0 = all checks passed.
 """
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -100,30 +105,51 @@ def main():
     ts = health.get("tailscale", {})
     check("health reports tailscale bind state",
           "tailscale" in health
-          and "cdp_bound" in ts and "control_bound" in ts,
-          f"interface={ts.get('interface')} address={ts.get('address')} "
-          f"cdp_bound={ts.get('cdp_bound')} control_bound={ts.get('control_bound')}")
-    if ts.get("address"):
-        check("tailscale listeners bound when an address exists",
+          and "cdp_bound" in ts and "control_bound" in ts
+          and ts.get("mode") in ("interface", "userspace", "down",
+                                 "unknown")
+          and "localapi_backend_state" in ts,
+          f"mode={ts.get('mode')} interface={ts.get('interface')} "
+          f"address={ts.get('address')} "
+          f"cdp_bound={ts.get('cdp_bound')} "
+          f"control_bound={ts.get('control_bound')} "
+          f"localapi_backend_state={ts.get('localapi_backend_state')}")
+    if ts.get("mode") == "interface":
+        check("tailscale listeners bound in interface mode",
               ts.get("cdp_bound") is True
               and ts.get("control_bound") is True)
+    if ts.get("mode") == "userspace":
+        check("userspace mode reports via_loopback and the address",
+              ts.get("via_loopback") is True
+              and bool(ts.get("address"))
+              and ts.get("localapi_backend_state") == "Running")
+    if os.environ.get("FAKE_LOCALAPI"):
+        # The harness runs a fake tailscaled LocalAPI in userspace
+        # shape; the controller must see exactly that.
+        check("FAKE_LOCALAPI: mode is userspace",
+              ts.get("mode") == "userspace",
+              f"mode={ts.get('mode')}")
 
     # 2. Park via the control port.
     try:
         request("POST", control + "/park")
         health = wait_chromium_state(control, "parked", args.timeout)
         check("POST /park parks Chromium", True)
-        # Status reads "parked" only when the tailscale listeners
-        # are bound too; on a host with no Tailscale address the
-        # correct overall status is "degraded" (CDP is unreachable
-        # from the tailnet) even though Chromium is parked.
-        if health.get("tailscale", {}).get("address"):
+        # Status reads "parked" only when the tailscale side is
+        # healthy for the host's shape: bound to the address in
+        # interface mode, or loopback-delivered in userspace mode.
+        # In down/unknown mode the correct overall status is
+        # "degraded" (CDP is unreachable from the tailnet) even
+        # though Chromium is parked.
+        if health.get("tailscale", {}).get("mode") in ("interface",
+                                                       "userspace"):
             check("health status is 'parked' after park",
                   health["status"] == "parked",
                   f"status={health['status']}")
         else:
             check("health status is 'degraded' after park "
-                  "(no tailscale address on this host)",
+                  "(tailscale mode "
+                  f"{health.get('tailscale', {}).get('mode')})",
                   health["status"] == "degraded",
                   f"status={health['status']}")
     except Exception as exc:

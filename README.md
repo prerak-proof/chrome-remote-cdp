@@ -111,6 +111,32 @@ controller itself is the security gate:
   container restart. If Tailscale is not up yet, those listeners
   simply stay down while everything else runs, and `/health`
   reports the state as `degraded` (see the Control API).
+
+**The second Tailscale shape: DSM userspace mode.** Tailscale
+comes in two shapes, and this stack reports both honestly:
+
+- **TUN shape** (generic Linux): `tailscale0` is a real interface
+  carrying the host's 100.x address. The interface discovery above
+  finds it, the controller binds CDP/control to it, and `/health`
+  reports mode `interface`.
+- **Userspace shape** (DSM, and the shape this NAS actually
+  runs): Tailscale on Synology runs in userspace-networking mode,
+  so there is **no `tailscale0` interface and no 100.x address on
+  the host at all** — interface discovery finds nothing, correctly.
+  tailscaled is still up, and its netstack **forwards tailnet
+  connections to the host's loopback listeners**, which is where
+  the controller's loopback binds answer. To report this shape
+  instead of reading `degraded` forever, the controller also reads
+  tailscaled's own state through its **LocalAPI**: compose mounts
+  the host's tailscaled socket read-only at
+  `/var/run/tailscale/tailscaled.sock`, and every rescan issues
+  `GET /localapi/v0/status` over it (a read — the only LocalAPI
+  call the controller ever makes; see SECURITY for the capability
+  note). `/health` then reports mode `userspace`, the Tailscale
+  address from tailscaled itself, and `via_loopback: true`. If
+  the LocalAPI answers but tailscaled is not running/ready the
+  mode is `down`; if the socket is unavailable the mode is
+  `unknown` and behavior is exactly the pre-LocalAPI behavior.
 - **noVNC binds `0.0.0.0:6082`** — Prerak's eyes, password-protected,
   reachable from LAN and tailnet, as the old wildcard 6082 publish
   was.
@@ -139,7 +165,11 @@ All ports are host ports (host networking — nothing is published).
 The tailscale address is whatever the controller currently reports
 in `/health`'s `tailscale` block; at the time of writing the NAS's
 tailnet address is 100.82.146.46, as an example only — it is not
-configured anywhere.)
+configured anywhere. In the DSM userspace shape the
+`<tailscale-ip>` binds do not exist — there is no such address on
+the host to bind — and the `127.0.0.1` binds are the delivery
+path, reached from the tailnet through tailscaled's netstack
+forwarding.)
 
 ## Deploy
 
@@ -167,13 +197,16 @@ top. When he gives it:
    NAS (Debian + Chromium from apt; slow on the Atom, once).
 4. Verify before calling it done:
    - `curl http://127.0.0.1:19224/health` on the NAS — every layer
-     reported; the `tailscale` block shows the discovered address
-     with `cdp_bound` and `control_bound` true; status `ok` once
-     Chromium is up.
+     reported. On this NAS (DSM userspace Tailscale) the
+     `tailscale` block should show mode `userspace`, the NAS's
+     100.x address, `via_loopback` true, and
+     `localapi_backend_state` `Running`; status `ok` once Chromium
+     is up. (On a TUN-shape host it instead shows mode `interface`
+     with `cdp_bound` and `control_bound` true.)
    - `curl http://<tailscale-ip>:19224/health` from another
      tailnet device — answers; and `ss -tlnp | grep -E '19222|19224'`
-     on the NAS shows both ports bound to the tailscale address
-     and loopback only, never `0.0.0.0`.
+     on the NAS shows both ports bound to loopback (and, in the
+     TUN shape, the tailscale address) only, never `0.0.0.0`.
    - Open `http://<nas>:6082/vnc.html`, enter the VNC password,
      confirm Chromium is on screen.
    - Tell Rocky it's up; he verifies the CDP side through the
@@ -228,7 +261,9 @@ call:
                   "binds": ["100.x.x.x", "127.0.0.1"]},
   "tailscale":   {"interface": "tailscale0",
                   "address": "100.x.x.x",
-                  "cdp_bound": true, "control_bound": true},
+                  "cdp_bound": true, "control_bound": true,
+                  "mode": "interface",
+                  "localapi_backend_state": "Running"},
   "profile_lock": "none | stale-cleared | held-by-running-chromium",
   "last_lock_recovery": null,
   "code_source": "baked | live",
@@ -240,21 +275,42 @@ call:
 
 Reading it: `status` is `ok` only when infrastructure is up,
 Chromium is `running`, the backend accepts, **and** the tailscale
-listeners are bound; `parked` when all of that holds and Chromium
-is intentionally parked; `degraded` for everything else (starting,
-failed, a dead layer, or **no Tailscale address bound** — CDP and
-control are then unreachable from the tailnet, which is a real
-degradation, while the loopback listeners keep the stack
-diagnosable from the NAS itself). `chromium.failure` and
-`chromium.log_tail` are populated only in the `failed` state.
+side is healthy for the host's shape (bound to the address in
+`interface` mode, loopback listeners up in `userspace` mode);
+`parked` when all of that holds and Chromium is intentionally
+parked; `degraded` for everything else (starting, failed, a dead
+layer, or tailscale `down`/`unknown` — CDP and control are then
+unreachable from the tailnet, which is a real degradation, while
+the loopback listeners keep the stack diagnosable from the NAS
+itself). `chromium.failure` and `chromium.log_tail` are populated
+only in the `failed` state.
 
-The `tailscale` block is the controller's actual listener state,
-not a claim about configuration: `interface`/`address` are what
-the in-process discovery currently finds on the host, and
-`cdp_bound`/`control_bound` are whether each listener is really
-bound to that address right now. If they disagree with
-expectations, run `python3 discover_tailnet_ip.py` on the NAS to
-see the same selection from the host side.
+The `tailscale` block is the controller's actual state, not a
+claim about configuration. Its `mode` field names the shape:
+
+- `interface` — an address was discovered on a host interface
+  (TUN shape). `interface`/`address` are what the in-process
+  discovery currently finds, and `cdp_bound`/`control_bound` are
+  whether each listener is really bound to that address right
+  now. If they disagree with expectations, run
+  `python3 discover_tailnet_ip.py` on the NAS to see the same
+  selection from the host side.
+- `userspace` — no interface address exists (DSM shape), but
+  tailscaled's LocalAPI reports `Running` with a Tailscale IPv4.
+  `address` is that address (from tailscaled, not from an
+  interface); `cdp_bound`/`control_bound` stay literally `false`
+  — nothing is bound to that address — and `via_loopback: true`
+  states the actual delivery path: tailscaled's netstack forwards
+  tailnet connections to the loopback listeners.
+- `down` — the LocalAPI answered but tailscaled is not `Running`
+  (or has no Tailscale IPv4), and no interface address exists.
+- `unknown` — no interface address and the LocalAPI is
+  unavailable (socket missing/unreadable). This is also the mode
+  on any host where the socket mount is absent.
+
+`localapi_backend_state` is tailscaled's `BackendState` string
+from the last LocalAPI read, or `null` when the LocalAPI is
+unavailable.
 
 ```sh
 curl -s http://<tailscale-ip>:19224/health
@@ -377,7 +433,9 @@ the Tailscale address is discovered by the controller at runtime.
 | `CDP_ALLOW_CIDRS` | (empty) | Optional source allowlist for the CDP/control listeners (loopback always allowed). Meaningful under host networking (source IPs are real); the bind itself is the primary gate — see SECURITY. |
 | `PROFILE_DIR` | `/config/profile` | Chromium user-data dir. |
 | `CDP_PROXY_PORT` / `CONTROL_PORT` / `NOVNC_PORT` / `VNC_PORT` / `CDP_BACKEND_PORT` | 19222 / 19224 / 6082 / 15900 / 9223 | Host ports (overrides are for local testing and collision avoidance; leave alone on the NAS unless a port is taken). |
-| `RESCAN_SECONDS` | 10 | How often the controller re-scans the host interfaces for the Tailscale address. |
+| `RESCAN_SECONDS` | 10 | How often the controller re-scans the host interfaces for the Tailscale address and re-reads the tailscaled LocalAPI. |
+| `TAILSCALE_SOCKET_HOST` | `/var/packages/Tailscale/etc/tailscaled.sock` | Compose-side: host path of tailscaled's LocalAPI socket, mounted read-only into the container. Set to `/var/run/tailscale/tailscaled.sock` on generic Linux. |
+| `TAILSCALE_SOCKET` | `/var/run/tailscale/tailscaled.sock` | In-container path of the LocalAPI socket the controller reads. |
 | `CHROMIUM_BIN` | `chromium` | Chromium executable name. |
 | `CHROME_ARCHIVE_URL` | (empty) | Exact archive URL override for refresh (test/ops knob). |
 
@@ -396,11 +454,14 @@ the Tailscale address is discovered by the controller at runtime.
   `curl -s http://127.0.0.1:19224/health` on the NAS itself. Read
   `status` first, then the layer that disagrees. If `status` is
   `degraded` and everything else is up, check the `tailscale`
-  block: no address bound means Tailscale is down on the NAS (or
-  has no 100.x address) — bring it up and the listeners bind on
-  their own within ~10 seconds; compare with
-  `python3 discover_tailnet_ip.py` on the NAS. Compare with the
-  old world: no screenshots, no guessing which side process died.
+  block's `mode`: `down` means tailscaled itself is not up/logged
+  in on the NAS — fix Tailscale and the state recovers on its own
+  within ~10 seconds; `unknown` means the controller cannot read
+  the LocalAPI socket (check the compose socket mount) and found
+  no interface address either. On this NAS, `userspace` with
+  status `ok`/`parked` is the healthy steady state. Compare with
+  the old world: no screenshots, no guessing which side process
+  died.
 - **Start / restart the stack:** `docker compose up -d` in the
   checkout (or Dockge). There is nothing network-related to
   configure or refresh — the controller discovers the address on
@@ -493,6 +554,20 @@ Also standing:
   (no Docker NAT in between), so unlike the old published-port
   design this list is meaningful — but it remains an extra, not
   the gate. The bind is the gate.
+- **The tailscaled LocalAPI socket is a capability, stated
+  plainly.** Compose mounts the host's `tailscaled.sock`
+  read-only so the controller can read Tailscale's state for
+  `/health`. LocalAPI access is gated by the connecting process's
+  uid, not by what the API method does: this container runs as
+  root, and root on the socket has write-level LocalAPI access
+  (it could, in principle, reconfigure or shut down tailscaled).
+  The `:ro` mount flag protects the socket *file*, not the API.
+  The controller only ever issues `GET /localapi/v0/status` —
+  that restraint is by code, auditable in `controller.py`, not by
+  enforcement. Accepting this mount means accepting that code
+  running as root in this container could administer the NAS's
+  Tailscale; that is the same trust already placed in the
+  container via host networking and the code-refresh path below.
 - **Code refresh trust boundary.** `POST /refresh_code` makes the
   container download and run code from this repo at `CHROME_REF`.
   Anyone who can reach the control port can trigger a refresh or a
@@ -563,3 +638,16 @@ Also standing:
   nothing; the controller discovers the host's Tailscale address
   in-process and binds CDP/control to it (plus loopback), re-
   scanning every 10 seconds. No address is configured anywhere.
+- 2026-12-04: deployed on the NAS, and the deploy surfaced the
+  second Tailscale shape: DSM runs tailscaled in
+  userspace-networking mode — no `tailscale0`, no host 100.x
+  address — so interface discovery found nothing and `/health`
+  read `degraded` permanently, even though the stack worked
+  (tailscaled's netstack forwards tailnet connections to the
+  loopback listeners). Health-reporting fix (Prerak approved):
+  compose mounts tailscaled's LocalAPI socket read-only; the
+  controller reads `GET /localapi/v0/status` on every rescan and
+  reports a `mode` (`interface` | `userspace` | `down` |
+  `unknown`). In `userspace` mode, loopback listeners up =
+  healthy. See Networking and SECURITY (the socket is a
+  capability, not just a read).

@@ -37,6 +37,19 @@ services:
       # Chromium profile (logins) persists here. Runs as root inside
       # the container, so there is no PUID/PGID matching to get wrong.
       - /volume2/PRERAK/nas-chrome/config:/config
+      # tailscaled's LocalAPI socket, read-only: lets the controller
+      # read Tailscale's state (GET /localapi/v0/status only) so
+      # /health can report the DSM userspace shape honestly (mode
+      # "userspace"; see README.md, Control API and SECURITY). The
+      # default is the DSM package path. On generic Linux the socket
+      # lives at /var/run/tailscale/tailscaled.sock -- point
+      # TAILSCALE_SOCKET_HOST at that instead. If the host path does
+      # not exist, Docker creates a directory at the source and the
+      # in-container target is not a socket; the controller treats
+      # that as "LocalAPI unavailable" and falls back to
+      # interface-only reporting, exactly as before this mount
+      # existed.
+      - ${TAILSCALE_SOCKET_HOST:-/var/packages/Tailscale/etc/tailscaled.sock}:/var/run/tailscale/tailscaled.sock:ro
     shm_size: "1gb"
     restart: unless-stopped
     healthcheck:
